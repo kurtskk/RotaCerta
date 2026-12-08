@@ -1,0 +1,48 @@
+services:
+  db:
+    image: postgres:15-alpine
+    container_name: rotacerta-db
+    environment:
+      POSTGRES_DB: ${DB_NAME:-rotacerta}
+      POSTGRES_USER: ${DB_USER:-rotacerta}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-rotacerta123}
+      TZ: America/Sao_Paulo
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./db_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-rotacerta} -d ${DB_NAME:-rotacerta}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: rotacerta-app
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      TZ: America/Sao_Paulo
+      DB_HOST: db
+      DB_PORT: 5432
+      DB_NAME: ${DB_NAME:-rotacerta}
+      DB_USER: ${DB_USER:-rotacerta}
+      DB_PASSWORD: ${DB_PASSWORD:-rotacerta123}
+      PORTAL_LOGIN: ${PORTAL_LOGIN}
+      PORTAL_SENHA: ${PORTAL_SENHA}
+      X_RC_CLIENT: ${X_RC_CLIENT:-portal-web/3.4.1}
+      PORTAL_BASE_URL: ${PORTAL_BASE_URL:-https://rotacerta.solucoesterceirizadas.com.br}
+      JAVA_OPTS: >-
+        -Xms256m -Xmx512m
+        -Duser.timezone=America/Sao_Paulo
+        -Dspring.profiles.active=docker
+    ports:
+      - "8080:8080"
+    restart: unless-stopped
+
+volumes:
+  rotacerta_db_data:

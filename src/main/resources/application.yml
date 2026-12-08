@@ -1,0 +1,87 @@
+spring:
+  application:
+    name: rotacerta-integracao
+
+  datasource:
+    url: jdbc:postgresql://${DB_HOST:localhost}:${DB_PORT:5432}/${DB_NAME:rotacerta}
+    username: ${DB_USER:rotacerta}
+    password: ${DB_PASSWORD:senha_insegura_dev}
+    driver-class-name: org.postgresql.Driver
+
+  jpa:
+    hibernate:
+      ddl-auto: update
+    show-sql: false
+    open-in-view: false
+    properties:
+      hibernate:
+        format_sql: true
+        dialect: org.hibernate.dialect.PostgreSQLDialect
+        jdbc:
+          time_zone: America/Sao_Paulo
+
+  jackson:
+    time-zone: America/Sao_Paulo
+    locale: pt_BR
+
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+    baseline-on-migrate: true
+
+  thymeleaf:
+    cache: false
+    prefix: classpath:/templates/
+    locale: pt_BR
+
+# Configuração do portal RotaCerta
+portal:
+  base-url: ${PORTAL_BASE_URL:https://rotacerta.solucoesterceirizadas.com.br}
+  api-prefix: /api/_/
+  login-endpoint: /auth/sessao
+  renew-endpoint: /auth/renovar
+  entregas-endpoint: /v2/entregas
+  entrega-detalhe-endpoint: /v2/entregas/{codigo_rastreio}
+  x-rc-client: ${X_RC_CLIENT:portal-web/3.4.1}
+  login: ${PORTAL_LOGIN:}
+  senha: ${PORTAL_SENHA:}
+
+# Coletor
+collector:
+  inicial-delay-ms: 5000
+  sincronizacao-intervalo-ms: 300000
+  pagina-tamanho: 20
+  max-retries: 15
+  backoff-initial-ms: 2000
+  backoff-max-ms: 60000
+  conexao-timeout-ms: 15000
+  leitura-timeout-ms: 45000
+
+# Interface web
+web:
+  page-size-default: 20
+  page-size-max: 100
+
+# Actuator
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics
+  endpoint:
+    health:
+      show-details: always
+  info:
+    env:
+      enabled: true
+
+logging:
+  level:
+    com.rotacerta: INFO
+    org.springframework.web: INFO
+    org.hibernate.SQL: WARN
+    org.flywaydb: INFO
+  pattern:
+    console: "%d{yyyy-MM-dd HH:mm:ss} %-5level [%thread] %logger{36} - %msg%n"
+
+# Nunca logar tokens ou credenciais

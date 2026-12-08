@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html xmlns:th="http://www.thymeleaf.org" lang="pt-BR">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Entregas - RotaCerta</title>
+    <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #f5f7fa; color: #333; line-height: 1.6; padding: 20px; }
+        .container { max-width: 1200px; margin: 0 auto; }
+        header { background: #0F5257; color: #fff; padding: 1rem 0; margin-bottom: 1.5rem; }
+        header h1 { font-size: 1.5rem; }
+        .actions { display: flex; gap: 0.5rem; margin-bottom: 1rem; flex-wrap: wrap; }
+        .btn { padding: 0.5rem 1rem; border: none; border-radius: 4px; cursor: pointer; font-size: 0.9rem; text-decoration: none; display: inline-block; }
+        .btn-primary { background: #0F5257; color: #fff; }
+        .btn-primary:hover { background: #0c3d3f; }
+        .btn-success { background: #2e7d32; color: #fff; }
+        .btn-success:hover { background: #1b5e20; }
+        .btn-secondary { background: #6c757d; color: #fff; }
+        .btn-secondary:hover { background: #545b62; }
+        .btn-sm { padding: 0.4rem 0.8rem; font-size: 0.85rem; }
+        table { width: 100%; border-collapse: collapse; background: #fff; border-radius: 8px; overflow: hidden; box-shadow: 0 2px 4px rgba(0,0,0,0.1); }
+        th, td { padding: 0.75rem; text-align: left; border-bottom: 1px solid #e0e0e0; }
+        th { background: #f2f5f7; font-weight: 600; color: #0F5257; }
+        tr:hover { background: #f9f9f9; }
+        .status { padding: 0.25rem 0.5rem; border-radius: 12px; font-size: 0.85rem; font-weight: 600; text-transform: uppercase; }
+        .status-aguardando_coleta { background: #fff3cd; color: #856404; }
+        .status-em_rota { background: #cce5ff; color: #004085; }
+        .status-entregue { background: #d4edda; color: #155724; }
+        .status-devolvida { background: #f8d7da; color: #721c24; }
+        .status-cancelada { background: #e2e3e5; color: #383d41; }
+        .badge { padding: 0.2rem 0.5rem; border-radius: 4px; font-size: 0.8rem; background: #e9ecef; color: #495057; }
+        .filters { background: #fff; padding: 1rem; border-radius: 8px; box-shadow: 0 2px 4px rgba(0,0,0,0.1); margin-bottom: 1rem; }
+        .filters form { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 0.75rem; align-items: end; }
+        .filters input, .filters select { padding: 0.5rem; border: 1px solid #ccc; border-radius: 4px; width: 100%; }
+        .pagination { display: flex; justify-content: center; gap: 0.25rem; margin-top: 1rem; }
+        .pagination a, .pagination span { padding: 0.4rem 0.7rem; border: 1px solid #ccc; border-radius: 4px; text-decoration: none; color: #0F5257; font-size: 0.9rem; }
+        .pagination a:hover { background: #f2f5f7; }
+        .pagination .current { background: #0F5257; color: #fff; border-color: #0F5257; }
+        .info { background: #e7f3ff; border-left: 4px solid #0F5257; padding: 0.75rem; margin-bottom: 1rem; border-radius: 4px; }
+        .empty { text-align: center; padding: 3rem; color: #666; }
+        .sync-info { font-size: 0.85rem; color: #666; margin-top: 0.25rem; }
+    </style>
+</head>
+<body>
+<header>
+    <div class="container">
+        <h1>🚚 RotaCerta - Entregas</h1>
+    </div>
+</header>
+
+<div class="container">
+    <div class="info">
+        <strong>Última sincronização:</strong>
+        <span th:text="${ultimaSincronizacao}">--</span>
+        <span class="sync-info" th:if="${ultimaSincronizacao != null}" th:text="' (' + ${ultimaSincronizacaoBrasilia} + ')'"> </span>
+        <a href="/entregas/sincronizacao" class="btn btn-sm btn-secondary" style="float: right;">Ver sincronização</a>
+    </div>
+
+    <div class="filters">
+        <form th:action="@{/entregas}" method="get">
+            <input type="text" name="busca" th:value="${busca}" placeholder="Buscar por rastreio, nota fiscal ou destinatário"/>
+            <select name="tipoBusca">
+                <option value="rastreio" th:selected="${tipoBusca == 'rastreio'}">Código de rastreio</option>
+                <option value="nota" th:selected="${tipoBusca == 'nota'}">Nota fiscal</option>
+                <option value="destinatario" th:selected="${tipoBusca == 'destinatario'}">Destinatário</option>
+            </select>
+            <select name="status">
+                <option value="">Todos os status</option>
+                <option value="aguardando_coleta" th:selected="${statusSelecionado == 'aguardando_coleta'}">Aguardando coleta</option>
+                <option value="em_rota_entrega" th:selected="${statusSelecionado == 'em_rota_entrega'}">Em rota de entrega</option>
+                <option value="entregue" th:selected="${statusSelecionado == 'entregue'}">Entregue</option>
+                <option value="devolvida" th:selected="${statusSelecionado == 'devolvida'}">Devolvida</option>
+                <option value="cancelada" th:selected="${statusSelecionado == 'cancelada'}">Cancelada</option>
+            </select>
+            <button type="submit" class="btn btn-primary">Filtrar</button>
+            <a th:href="@{/entregas}" class="btn btn-secondary">Limpar</a>
+        </form>
+    </div>
+
+    <div th:if="${totalElementos == 0}" class="empty">
+        <p>Nenhuma entrega encontrada.</p>
+        <p th:if="${busca != null}">Não foram encontrados resultados para "<span th:text="${busca}"></span>".</p>
+    </div>
+
+    <table th:if="${totalElementos != 0}">
+        <thead>
+        <tr>
+            <th>Código de rastreio</th>
+            <th>Nota fiscal</th>
+            <th>Destinatário</th>
+            <th>Cidade / UF</th>
+            <th>Origem</th>
+            <th>Status</th>
+            <th>Previsão</th>
+            <th>Última atualização</th>
+            <th>Ação</th>
+        </tr>
+        </thead>
+        <tbody>
+        <tr th:each="entrega : ${entregas}">
+            <td><span class="badge" th:text="${entrega.codigoRastreio}"></span></td>
+            <td th:text="${entrega.notaFiscal}">-</td>
+            <td th:text="${entrega.destinatarioNome}">-</td>
+            <td>
+                <span th:text="${entrega.destinatarioCidade}">-</span>
+                <span th:text="'- ' + ${entrega.destinatarioUf}">-</span>
+            </td>
+            <td>
+                <span th:text="${entrega.origemCidade}">-</span>
+                <span th:text="' / ' + ${entrega.origemUf}">-</span>
+            </td>
+            <td>
+                <span class="status" th:class="|status-${entrega.status}|" th:text="${entrega.status}">status</span>
+            </td>
+            <td th:text="${entrega.previsaoEntrega}">-</td>
+            <td th:text="${entrega.atualizadoEmBrasilia}">-</td>
+            <td>
+                <a th:href="@{/entregas/{codigo}(codigo=${entrega.codigoRastreio})}" class="btn btn-sm btn-primary">Ver detalhes</a>
+            </td>
+        </tr>
+        </tbody>
+    </table>
+
+    <div th:if="${totalElementos != 0}" class="pagination">
+        <span th:text="'Página ' + ${paginaAtual + 1} + ' de ' + ${totalPaginas}"></span>
+        <a th:if="${paginaAtual > 0}" th:href="@{/entregas(pagina=${paginaAtual-1}, tamanho=${tamanho}, status=${statusSelecionado}, busca=${busca}, tipoBusca=${tipoBusca})}" class="btn btn-sm btn-secondary">Anterior</a>
+        <a th:if="${paginaAtual < totalPaginas - 1}" th:href="@{/entregas(pagina=${paginaAtual+1}, tamanho=${tamanho}, status=${statusSelecionado}, busca=${busca}, tipoBusca=${tipoBusca})}" class="btn btn-sm btn-secondary">Próxima</a>
+    </div>
+</div>
+
+</body>
+</html>
