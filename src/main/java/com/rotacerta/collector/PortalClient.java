@@ -6,6 +6,8 @@ import com.rotacerta.collector.dto.EntregasPageDto;
 import com.rotacerta.collector.dto.EntregaDto;
 import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpMethod;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.stereotype.Service;
 import org.springframework.web.client.HttpClientErrorException;
@@ -19,23 +21,19 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
-import java.util.ArrayList;
-import java.util.List;
+import java.util.Collections;
+import java.util.function.Supplier;
 
 /**
  * Cliente HTTP para a API do portal RotaCerta.
  *
  * Implementa:
  * - Timeout de conexão e leitura
- * - Retry com exponential backoff + jitter, com MUITAS tentativas para respeitar rate limit
+ * - Retry com exponential backoff + jitter, apenas para erros que podem se resolver
+ *   (429, 5xx, falha de rede). Erros 400/403/404 NÃO são repetidos.
  * - Respeito a HTTP 429 (rate limit) e Retry-After
  * - Detecção de 401 token_expirado com renovação automática
  * - Não loga tokens ou credenciais
- *
- * Configurado para ser resiliente ao rate limit do portal:
- * - Até 15 tentativas por requisição
- * - Backoff inicial de 2 segundos, máximo de 60 segundos
- * - Pausa de 1 segundo entre páginas
  */
 @Service
 public class PortalClient {
@@ -62,86 +60,26 @@ public class PortalClient {
                 .build();
     }
 
-    public void setMaxRetries(int maxRetries) { this.maxRetries = maxRetries; }
-    public void setBackoffInitialMs(long backoffInitialMs) { this.backoffInitialMs = backoffInitialMs; }
-    public void setBackoffMaxMs(long backoffMaxMs) { this.backoffMaxMs = backoffMaxMs; }
-
     /**
      * Busca uma página de entregas da listagem paginada.
-     * Implementa retry com backoff exponencial e renovação de token em caso de 401.
-     * Em caso de 429 (rate limit), aguarda o Retry-After ou backoff exponencial
-     * e tenta novamente, permitindo completar a carga mesmo que demore mais tempo.
      */
     public EntregasPageDto buscarEntregasPagina(int pagina, int porPagina, String ordenar) {
-        int tentativa = 0;
-        long tempoEspera = backoffInitialMs;
+        UriComponentsBuilder builder = UriComponentsBuilder.fromUriString(config.getFullEntregasUrl())
+                .queryParam("pagina", pagina)
+                .queryParam("por_pagina", porPagina)
+                .queryParam("ordenar", ordenar);
 
-        while (true) {
-            tentativa++;
+        HttpEntity<String> request = new HttpEntity<>(authService.headersAutenticados());
+
+        return executarComRetry(() -> {
+            ResponseEntity<String> response = restTemplate.exchange(
+                    builder.toUriString(), HttpMethod.GET, request, String.class);
             try {
-                UriComponentsBuilder builder = UriComponentsBuilder.fromUriString(config.getFullEntregasUrl())
-                        .queryParam("pagina", pagina)
-                        .queryParam("por_pagina", porPagina)
-                        .queryParam("ordenar", ordenar);
-
-                HttpEntity<String> request = new HttpEntity<>(authService.headersAutenticados());
-
-                ResponseEntity<String> response = restTemplate.exchange(
-                        builder.toUriString(),
-                        org.springframework.http.HttpMethod.GET,
-                        request,
-                        String.class);
-
-                try {
-                    return objectMapper.readValue(response.getBody(), EntregasPageDto.class);
-                } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
-                    throw new RuntimeException("Erro ao fazer parse da resposta de entregas: " + e.getMessage(), e);
-                }
-
-            } catch (HttpClientErrorException.Unauthorized e) {
-                // 401: tentar renovar token, se falhar fazer login completo
-                if (tentativa <= maxRetries) {
-                    if (authService.renovarToken()) {
-                        continue;
-                    }
-                    // Renovação falhou, tentar login completo
-                    authService.autenticar();
-                    continue;
-                }
-                throw new RuntimeException("Falha de autenticação após renovação: " + e.getStatusCode(), e);
-
-            } catch (HttpClientErrorException.TooManyRequests e) {
-                // 429: respeitar Retry-After ou backoff exponencial
-                // Mais tentativas permitem completar a carga mesmo com rate limit agressivo
-                if (tentativa > maxRetries) {
-                    throw new RuntimeException("Rate limit excedido após " + maxRetries + " tentativas", e);
-                }
-                long retryAfter = extrairRetryAfter(e);
-                aguardar(retryAfter > 0 ? retryAfter : tempoEspera);
-                tempoEspera = Math.min(tempoEspera * 2 + jitter(), backoffMaxMs);
-                log.warn("Rate limit (429) na página {} - tentativa {}/{}, aguardando {}ms",
-                        pagina, tentativa, maxRetries, tempoEspera);
-                continue;
-
-            } catch (HttpClientErrorException | HttpServerErrorException e) {
-                // Erros HTTP 4xx/5xx: retry com backoff
-                if (tentativa > maxRetries) {
-                    throw new RuntimeException("Erro HTTP " + e.getStatusCode() + " após " + maxRetries + " tentativas", e);
-                }
-                aguardar(tempoEspera);
-                tempoEspera = Math.min(tempoEspera * 2 + jitter(), backoffMaxMs);
-                continue;
-
-            } catch (RestClientException e) {
-                // Indisponibilidade de rede: retry com backoff
-                if (tentativa > maxRetries) {
-                    throw new RuntimeException("Portal indisponível após " + maxRetries + " tentativas", e);
-                }
-                aguardar(tempoEspera);
-                tempoEspera = Math.min(tempoEspera * 2 + jitter(), backoffMaxMs);
-                continue;
+                return objectMapper.readValue(response.getBody(), EntregasPageDto.class);
+            } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
+                throw new RuntimeException("Erro ao fazer parse da resposta de entregas: " + e.getMessage(), e);
             }
-        }
+        }, "buscarEntregasPagina(pagina=" + pagina + ")");
     }
 
     /**
@@ -149,59 +87,82 @@ public class PortalClient {
      * Retorna o DTO da entrega com ocorrências.
      */
     public EntregaDto buscarDetalheEntrega(String codigoRastreio) {
+        String url = config.getFullEntregaDetalheUrl(codigoRastreio);
+        HttpEntity<String> request = new HttpEntity<>(authService.headersAutenticados());
+
+        return executarComRetry(() -> {
+            ResponseEntity<String> response = restTemplate.exchange(
+                    url, HttpMethod.GET, request, String.class);
+            try {
+                return objectMapper.readValue(response.getBody(), EntregaDto.class);
+            } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
+                throw new RuntimeException("Erro ao fazer parse da resposta de detalhes da entrega", e);
+            }
+        }, "buscarDetalheEntrega(codigo=" + codigoRastreio + ")");
+    }
+
+    /**
+     * Executa uma ação HTTP com retry.
+     *
+     * Repete apenas erros que podem se resolver com o tempo:
+     * - 429 (rate limit): respeita Retry-After ou backoff exponencial
+     * - 5xx (erro do servidor): backoff exponencial
+     * - 401 (token expirado): renova o token e repete
+     * - falha de rede: backoff exponencial
+     *
+     * Erros 400, 403, 404 NÃO são repetidos — não se resolvem sozinhos.
+     */
+    private <T> T executarComRetry(Supplier<T> acao, String contexto) {
         int tentativa = 0;
         long tempoEspera = backoffInitialMs;
 
         while (true) {
             tentativa++;
             try {
-                String url = config.getFullEntregaDetalheUrl(codigoRastreio);
-                HttpEntity<String> request = new HttpEntity<>(authService.headersAutenticados());
-
-                ResponseEntity<String> response = restTemplate.exchange(
-                        url,
-                        org.springframework.http.HttpMethod.GET,
-                        request,
-                        String.class);
-
-                try {
-                    return objectMapper.readValue(response.getBody(), EntregaDto.class);
-                } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
-                    throw new RuntimeException("Erro ao fazer parse da resposta de detalhes da entrega", e);
-                }
+                return acao.get();
 
             } catch (HttpClientErrorException.Unauthorized e) {
                 // 401: tentar renovar token, se falhar fazer login completo
-                if (tentativa <= maxRetries) {
-                    if (authService.renovarToken()) {
-                        continue;
-                    }
-                    // Renovação falhou, tentar login completo
-                    authService.autenticar();
+                if (tentativa > maxRetries) {
+                    throw new RuntimeException("Falha de autenticação após renovação (" + contexto + "): "
+                            + e.getStatusCode(), e);
+                }
+                if (authService.renovarToken()) {
                     continue;
                 }
-                throw new RuntimeException("Falha de autenticação ao buscar detalhes: " + e.getStatusCode(), e);
+                authService.autenticar();
+                continue;
 
             } catch (HttpClientErrorException.TooManyRequests e) {
+                // 429: respeitar Retry-After ou backoff exponencial
                 if (tentativa > maxRetries) {
-                    throw new RuntimeException("Rate limit excedido ao buscar detalhes", e);
+                    throw new RuntimeException("Rate limit excedido após " + maxRetries + " tentativas (" + contexto + ")", e);
                 }
                 long retryAfter = extrairRetryAfter(e);
                 aguardar(retryAfter > 0 ? retryAfter : tempoEspera);
                 tempoEspera = Math.min(tempoEspera * 2 + jitter(), backoffMaxMs);
+                log.warn("Rate limit (429) {} - tentativa {}/{}, aguardando {}ms",
+                        contexto, tentativa, maxRetries, tempoEspera);
                 continue;
 
-            } catch (HttpClientErrorException | HttpServerErrorException e) {
+            } catch (HttpClientErrorException e) {
+                // 400, 403, 404 etc.: não repetir — não se resolvem sozinhos
+                throw new RuntimeException("Erro HTTP " + e.getStatusCode() + " (" + contexto + ")", e);
+
+            } catch (HttpServerErrorException e) {
+                // 5xx: repetir com backoff
                 if (tentativa > maxRetries) {
-                    throw new RuntimeException("Erro HTTP " + e.getStatusCode() + " ao buscar detalhes", e);
+                    throw new RuntimeException("Erro HTTP " + e.getStatusCode() + " após " + maxRetries
+                            + " tentativas (" + contexto + ")", e);
                 }
                 aguardar(tempoEspera);
                 tempoEspera = Math.min(tempoEspera * 2 + jitter(), backoffMaxMs);
                 continue;
 
             } catch (RestClientException e) {
+                // Indisponibilidade de rede: repetir com backoff
                 if (tentativa > maxRetries) {
-                    throw new RuntimeException("Portal indisponível ao buscar detalhes", e);
+                    throw new RuntimeException("Portal indisponível após " + maxRetries + " tentativas (" + contexto + ")", e);
                 }
                 aguardar(tempoEspera);
                 tempoEspera = Math.min(tempoEspera * 2 + jitter(), backoffMaxMs);
@@ -247,21 +208,35 @@ public class PortalClient {
      * Percorre todas as páginas de entregas e retorna a lista completa.
      * Usado na sincronização incremental.
      * Cada página aguarda 1 segundo para respeitar o rate limit do portal.
+     *
+     * @param ordenar critério de ordenação enviado ao portal (ex: "-criado_em" ou "-atualizado_em")
+     * @param pararAntesDe data de corte: para de buscar páginas ao encontrar o primeiro
+     *                     item com atualizado_em <= pararAntesDe (null = não para antecipadamente)
      */
-    public List<EntregaDto> buscarTodasEntregas() {
-        List<EntregaDto> todas = new ArrayList<>();
+    public java.util.List<EntregaDto> buscarTodasEntregas(String ordenar, java.time.OffsetDateTime pararAntesDe) {
+        java.util.List<EntregaDto> todas = new java.util.ArrayList<>();
         int pagina = 1;
         int porPagina = 20;
-        String ordenar = "-criado_em";
+        boolean encontrouAntigo = false;
 
         EntregasPageDto primeira = buscarEntregasPagina(pagina, porPagina, ordenar);
         if (primeira == null || primeira.getItens() == null) {
             return todas;
         }
 
-        todas.addAll(primeira.getItens());
-        Integer totalPaginas = primeira.getTotal_paginas();
+        for (EntregaDto dto : primeira.getItens()) {
+            if (pararAntesDe != null && dto.getAtualizado_em() != null
+                    && !dto.getAtualizado_em().isAfter(pararAntesDe)) {
+                encontrouAntigo = true;
+                break;
+            }
+            todas.add(dto);
+        }
+        if (encontrouAntigo) {
+            return todas;
+        }
 
+        Integer totalPaginas = primeira.getTotal_paginas();
         if (totalPaginas == null || totalPaginas <= 1) {
             return todas;
         }
@@ -269,12 +244,30 @@ public class PortalClient {
         for (int p = 2; p <= totalPaginas; p++) {
             EntregasPageDto paginaResult = buscarEntregasPagina(p, porPagina, ordenar);
             if (paginaResult != null && paginaResult.getItens() != null) {
-                todas.addAll(paginaResult.getItens());
+                for (EntregaDto dto : paginaResult.getItens()) {
+                    if (pararAntesDe != null && dto.getAtualizado_em() != null
+                            && !dto.getAtualizado_em().isAfter(pararAntesDe)) {
+                        encontrouAntigo = true;
+                        break;
+                    }
+                    todas.add(dto);
+                }
+                if (encontrouAntigo) {
+                    break;
+                }
             }
             // Pausa de 1 segundo entre páginas para respeitar rate limit
             aguardar(1000);
         }
 
         return todas;
+    }
+
+    /**
+     * Percorre todas as páginas de entregas (ordenacao por -criado_em, sem parada antecipada).
+     * Mantido para compatibilidade com a carga inicial.
+     */
+    public java.util.List<EntregaDto> buscarTodasEntregas() {
+        return buscarTodasEntregas("-criado_em", null);
     }
 }

@@ -11,12 +11,7 @@ import java.time.OffsetDateTime;
  * não fornece identificador próprio para ocorrências.
  */
 @Entity
-@Table(name = "ocorrencias",
-    uniqueConstraints = {
-        @UniqueConstraint(columnNames = {
-            "entrega_codigo_rastreio", "tipo", "descricao", "ocorrido_em"
-        })
-    })
+@Table(name = "ocorrencias")
 public class Ocorrencia {
 
     @Id

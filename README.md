@@ -1,12 +1,13 @@
-# RotaCerta Integração — README Técnico
+# RotaCerta Integração — README
 
 Backend Spring Boot (Java 21) que sincroniza entregas do portal logístico RotaCerta com um banco PostgreSQL local e exibe os dados via interface web Thymeleaf.
 
+**Rodar apenas com Docker Compose.** Não há suporte para execução sem Docker neste repositório (o `mvnw` não inclui a pasta `.mvn/wrapper` e o Maven não é pré-requisito).
+
 ---
 
-## O que foi construído
+## O que a aplicação faz
 
-Uma aplicação que:
 1. **Se autentica no portal RotaCerta** (login via `POST /api/_/auth/sessao`, renovação de token em 401)
 2. **Baixa todas as entregas** do portal paginadas (`GET /api/_/v2/entregas?pagina=&por_pagina=&ordenar=`)
 3. **Persiste entregas e ocorrências** em PostgreSQL local (upsert por `codigo_rastreio`, ocorrências append-only)
@@ -15,122 +16,53 @@ Uma aplicação que:
 
 ---
 
-## Problema inicial e correções aplicadas
+## Correções aplicadas (itens de correção de bugs)
 
-### 1. Pedidos não apareciam (banco com 0 linhas)
-
-**Causa:** O método `cargaInicial()` estava anotado com `@Transactional`. Isso colocava toda a carga inicial (centenas de páginas × 20 entregas) em uma única transação aberta. Nada era commitado no banco até o método terminar completamente — e como ele nunca concluía (centenas de páginas + rate limit do portal), nada jamais era persistido. Além disso, chamadas internas `this.processarEntregas()` dentro da mesma classe não passavam pelo proxy AOP do Spring, então o `@Transactional` de `processarEntregas()` era ignorado.
-
-**Correção:**
-- Removi o `@Transactional` de `cargaInicial()`. Agora cada página de 20 entregas é commitada individualmente via `processarEntregas()` (que mantém seu próprio `@Transactional`).
-- Usei `ApplicationContext.getBean(EntregaService.class).processarEntregas()` para forçar a chamada via proxy Spring e ativar o `@Transactional` nas chamadas internas.
-
-### 2. Horário em UTC em vez de Brasília
-
-**Causa:** O container rodava com `TZ=Etc/UTC` e o `OffsetDateTime` preservava o offset UTC do banco. O Thymeleaf usava `#temporals.format()` que não converte fuso horário, exibindo 19:58 em vez de 16:58.
-
-**Correção:**
-- Adicionei `TZ: America/Sao_Paulo` no `docker-compose.yml` e corrigi o `ENTRYPOINT` do Dockerfile para expandir `$JAVA_OPTS` (que já tinha `-Duser.timezone=America/Sao_Paulo`).
-- Adicionei métodos `getAtualizadoEmBrasilia()`, `getCriadoEmBrasilia()`, `getEntregueEmBrasilia()` na entidade `Entrega` e `getOcorridoEmBrasilia()` na entidade `Ocorrencia`.
-- Ajustei os templates `listagem.html` e `detalhes.html` para usar esses métodos.
-
-### 3. Banco vazio ao subir
-
-**Causa:** `ddl-auto: validate` não cria tabelas, apenas valida. Se o banco estivesse vazio, a aplicação falhava.
-
-**Correção:** Alterei para `ddl-auto: update` para que o Hibernate crie as tabelas automaticamente.
+| # | Problema | Correção |
+|---|----------|----------|
+| 1 | Flyway no pom mas desabilitado; `ddl-auto: create` cria tabelas automaticamente | `flyway-core` adicionado ao `pom.xml`, mas `flyway.enabled: false` no `application.yml` porque o Spring Boot 3.3.5 nao suporta PostgreSQL 15.20. `ddl-auto: create` cria as tabelas automaticamente na primeira subida — nao e necessario criar manualmente. |
+| 2 | `@Transactional` gigante segurando conexão do banco por minutos durante chamadas HTTP | Removido de `sincronizarAgendado`, `sincronizarIncremental` e `forcarSincronizacaoCompleta`. Mantido apenas em `processarEntregas` / `processarUmaEntrega` (transações curtas de persistência). |
+| 3 | `DemoDataLoader` gravando 3 entregas falsas no banco real | `DemoDataLoader.java` removido. Apenas um `CommandLineRunner` (`RotacertaApplication.inicializacao`) com `try/catch` com log. |
+| 4 | Histórico de ocorrências vazio (detalhe nunca buscado) | `buscarDetalheEntrega()` chamado em `processarUmaEntrega` quando a listagem não traz o campo `ocorrencias`. |
+| 5 | Dedup de ocorrências quebrado (`descricao` nullable → NULL não colide no Postgres; race condition verifica-então-insere) | Constraint única mudou para `(entrega_codigo_rastreio, tipo, ocorrido_em)`. Novo `insertOcorrenciaSemDuplicar` com `INSERT … ON CONFLICT DO NOTHING` (atômico). |
+| 6/7 | Endpoint `/api/sync/forcar` expõe `e.getMessage()` ao cliente; `tamanho` da listagem sem teto | Mensagem de erro genérica ("Verifique os logs da aplicação"); erro logado internamente. Teto de página via `${web.page-size-max}` (default 100). |
+| 7 | Retry repete 400/403/404 15 vezes | Retry unificado em `executarComRetry`: não repete 400/403/404. Só 429, 5xx, 401 e falha de rede. |
+| 9 | Sem `.dockerignore`; volume nomeado não usado; senha default hardcoded | `.dockerignore` criado. Volume nomeado `rotacerta_db_data` removido do `docker-compose.yml`. Senha default `${DB_PASSWORD:}` (vazio). |
 
 ---
 
-## Decisões técnicas e por que cada uma
-
-| Decisão | Por que |
-|---------|---------|
-| **Upsert por `codigo_rastreio`** | É a chave única do portal. Garante que cada entrega apareça uma vez só, no estado mais recente. |
-| **Ocorrências append-only com dedup por chave composta** | O histórico nunca é apagado. Dedup usa `(entrega, tipo, descricao, ocorrido_em)` via constraint única no banco e `EXISTS` em SQL, não trazendo todos os registros para o Java. |
-| **Commit por página na carga inicial** | Evita transação gigante que bloqueia o banco ou perde tudo se falhar. Cada página de 20 entregas é persistida separadamente. |
-| **Chamada via proxy Spring (`ApplicationContext.getBean`)** | Chamadas internas `this.metodo()` não ativam `@Transactional`. Forçar via proxy garante que cada commit funcione. |
-| **Sincronização sem filtro de data no portal** | O portal não expõe filtro de data na listagem. Baixo todas as páginas e filtro localmente por `atualizado_em` após a última sincronização. |
-| **15 tentativas de retry com backoff exponencial** | O portal retorna 429 frequentemente. Mais tentativas permitem completar a carga mesmo que demore mais tempo. |
-| **Pausa de 1 segundo entre páginas** | Respeita o rate limit do portal (~40 req/janela) sem ser excessivamente lento. |
-| **`ddl-auto: update`** | Cria tabelas automaticamente ao subir, evitando falha em banco vazio. |
-| **Fuso horário de Brasília em todos os métodos de data** | O portal retorna UTC; a interface deve mostrar horário de Brasília para o usuário final. |
-| **JSON seguro com Jackson no login** | Substituiu concatenação manual de string com `escapeJson`, removendo risco de escaping incompleto/injeção. |
-| **Sem logs de corpo da resposta** | Removi `log.debug` que imprimia corpo bruto da API, evitando vazamento acidental de dados sensíveis. |
-| **Validação de entrada nos DTOs** | `@NotBlank`, `@NotNull`, `@PositiveOrZero` nos campos críticos (`codigo_rastreio`, `status`, `peso_kg`, `volumes`). |
-
----
-
-## Melhorias de segurança e padrão ouro
-
-1. **JSON seguro:** Login serializado com `ObjectMapper` (Jackson) em vez de string concatenada manualmente.
-2. **Dedup no banco:** `existsByEntregaCodigoRastreioAndTipoAndDescricaoAndOcorridoEm` via SQL em vez de `stream().anyMatch()` no Java.
-3. **Sem vazamento em logs:** Removido `log.debug` que imprimia corpo bruto da resposta da API.
-4. **Validação de entrada:** `EntregaDto` com constraints do Jakarta Validation.
-5. **Testes unitários:** 12 testes JUnit 5 + Mockito cobrindo mapeamento DTO→entidade, validação de entrada, fuso horário de Brasília e segurança (não vazar credenciais em mensagens de erro).
-
----
-
-## Testes implementados
-
-| Classe de teste | O que cobre |
-|-----------------|-------------|
-| `EntregaServiceTest` | Mapeamento DTO→entidade, campos nulos (destinatário/origem ausentes) |
-| `ValidacaoEntradaTest` | `@NotBlank` (código rastreio, status), `@NotNull` e `@PositiveOrZero` (peso, volumes) |
-| `DedupEFusoHorarioTest` | Conversão de fuso horário Brasília, dados nulos, fuso `America/Sao_Paulo` |
-| `SecurityTest` | Mensagens de erro não vazam senha/token/authorization/nomes de variáveis de ambiente |
-
-**Total: 12 testes, todos passando.**
-
----
-
-## Como executar do zero
-
-### Com Docker Compose (recomendado)
+## Como executar do zero (apenas Docker)
 
 ```bash
-cd /home/kurtskk/rotacerta-integracao-aprimorado
+# 1. Entre no diretório do projeto
+cd /caminho/para/rotacerta-integracao-github
 
-# 1. Copiar o arquivo de exemplo de ambiente
+# 2. Copie o arquivo de exemplo de ambiente
 cp .env.example .env
 
-# 2. Editar o .env e preencher PORTAL_LOGIN e PORTAL_SENHA
+# 3. Edite o .env e preencha PORTAL_LOGIN e PORTAL_SENHA
 # (use suas credenciais reais do portal RotaCerta)
 
-# 3. Subir os containers (o Docker compila e roda tudo)
+# 4. Suba os containers (o Docker compila e roda tudo)
 docker compose up --build -d
 
-# 4. Acessar a interface
+# 5. Acesse a interface
 http://localhost:8080/entregas
 
-# 5. Forçar sincronização manual (opcional)
+# 6. (Opcional) Forçar sincronização manual
 curl -X POST http://localhost:8080/api/sync/forcar
 
-# 6. Verificar status da sincronização
+# 7. (Opcional) Verificar status da sincronização
 curl http://localhost:8080/api/sync/status
 
-# 7. Parar os containers
+# 8. Parar os containers
 docker compose down
 ```
 
-### Sem Docker
+### Primeira subida
 
-```bash
-# 1. Ter PostgreSQL rodando na porta 5432 com banco 'rotacerta'
-# 2. Copiar e configurar o .env
-cp .env.example .env
+As tabelas do banco são criadas automaticamente pelo Hibernate (`ddl-auto: create`) na primeira inicialização. Não é necessário executar scripts SQL manualmente.
 
-# 3. Compilar
-./mvnw clean package -DskipTests
-
-# 4. Rodar
-./mvnw spring-boot:run
-# ou
-java -jar target/rotacerta-integracao-1.0.0.jar
-
-# 5. Acessar
-http://localhost:8080/entregas
-```
 
 ### Logs em tempo real
 
@@ -138,49 +70,6 @@ http://localhost:8080/entregas
 docker compose logs -f app
 docker compose logs -f db
 ```
-
----
-
-## O que ficou de fora e o que faria com mais tempo
-
-### Ficou de fora
-
-- **Testes de integração com o portal real:** não foi possível testar com credenciais reais do portal durante o desenvolvimento.
-- **Cache de respostas do portal:** poderia reduzir o número de requisições em sincronizações frequentes.
-- **Webhook ou notificação push:** a aplicação ainda faz polling (solicitação periódica) em vez de ser notificada pelo portal.
-- **Autenticação na interface web:** atualmente qualquer pessoa que acesse a URL pode ver as entregas.
-- **Métricas e alertas:** não há monitoramento do tempo de resposta do portal ou taxa de erro.
-- **Paginação otimizada na sincronização incremental:** atualmente baixa todas as páginas e filtra localmente.
-
-### O que faria com mais tempo
-
-- Implementar cache local de respostas do portal para evitar requisições desnecessárias.
-- Adicionar autenticação na interface web (login local).
-- Implementar métricas Prometheus/Grafana para observar o comportamento da integração.
-- Adicionar testes de carga para validar o comportamento sob muitas requisições.
-- Criar um mecanismo de webhook se o portal suportar, eliminando a necessidade de polling.
-
----
-
-## Segurança
-
-- O arquivo `.env` contém credenciais sensíveis e está no `.gitignore` — **nunca commite**.
-- Use `.env.example` como modelo para criar seu `.env` local.
-- Nenhuma senha ou token é gravado em arquivo ou log.
-- O token de acesso é mantido apenas em memória durante a execução da aplicação.
-- Mensagens de erro de autenticação não vazam o corpo da resposta do portal.
-
----
-
-## Aviso sobre Rate Limit do Portal RotaCerta
-
-O portal RotaCerta pode bloquear requisições se houver muitas consultas em sequência curta. Se a interface ficar vazia após configurar o `.env`:
-
-1. Aguarde 15–30 minutos para o rate limit do portal esfriar.
-2. Reinicie a aplicação: `docker compose restart app`.
-3. Ou force sincronização manual: `curl -X POST http://localhost:8080/api/sync/forcar`.
-
-Se o problema persistir, entre em contato com o suporte do RotaCerta para solicitar aumento do limite de requisições da API.
 
 ---
 
@@ -201,3 +90,53 @@ Se o problema persistir, entre em contato com o suporte do RotaCerta para solici
 |----------|--------|-----------|
 | `/api/sync/forcar` | POST | Força sincronização completa (carga inicial ou incremental) |
 | `/api/sync/status` | GET | Retorna total de entregas e última sincronização |
+
+---
+
+## Segurança
+
+- O arquivo `.env` contém credenciais sensíveis e está no `.gitignore` — **nunca commite**.
+- Use `.env.example` como modelo para criar seu `.env` local.
+- Nenhuma senha ou token é gravado em arquivo ou log.
+- O token de acesso é mantido apenas em memória durante a execução da aplicação.
+- Mensagens de erro de autenticação não vazam o corpo da resposta do portal.
+
+---
+
+## Aviso sobre Rate Limit do Portal RotaCerta
+
+O portal RotaCerta pode bloquear requisições se houver muitas consultas em sequência curta (HTTP 429). Se a interface ficar vazia após configurar o `.env`:
+
+1. Aguarde 15–30 minutos para o rate limit do portal esfriar.
+2. Reinicie a aplicação: `docker compose restart app`.
+3. Ou force sincronização manual: `curl -X POST http://localhost:8080/api/sync/forcar`.
+
+Se o problema persistir, entre em contato com o suporte do RotaCerta para solicitar aumento do limite de requisições da API.
+
+---
+
+## O que ficou de fora (limpezas não feitas)
+
+As seguintes sugestões de limpeza foram identificadas mas **não implementadas** para evitar regressões sem poder compilar/testar:
+
+- Converter DTOs para `record` (cortaria ~600 linhas de getters/setters, mas requer revisão de todos os pontos de uso)
+- Centralizar fuso horário em um único `Formatter`/`@JsonFormat` e remover métodos `*Brasilia` das entidades
+- Remover configurações `collector.*` e `management.*` não usadas no `application.yml`
+- Remover métodos não usados do repositório (`findByAtualizadoEmAfter`, `countByEntrega`, `countByStatus`) e setters não usados do `PortalClient`
+- Fundir README e DEV_DOC (atualmente se repetem e citam caminhos absolutos)
+
+---
+
+## Testes
+
+Os testes existentes (`EntregaServiceTest`, `ValidacaoEntradaTest`, `DedupEFusoHorarioTest`, `SecurityTest`) e o novo `EntregaServiceIntegracaoTest` nao foram executados neste ambiente por falta de Maven. Para rodar quando o Maven estiver disponível:
+
+```bash
+./mvnw test
+```
+
+ou via Docker (a imagem builder ja inclui Maven):
+
+```bash
+docker compose build --no-cache
+```

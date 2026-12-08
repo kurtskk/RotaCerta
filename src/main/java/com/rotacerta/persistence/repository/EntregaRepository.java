@@ -8,7 +8,6 @@ import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 import org.springframework.stereotype.Repository;
 
-import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.Optional;
@@ -34,15 +33,10 @@ public interface EntregaRepository extends JpaRepository<Entrega, String> {
 
     Page<Entrega> findByPedidoClienteContainingIgnoreCase(String pedidoCliente, Pageable pageable);
 
-    @Query("SELECT e FROM Entrega e WHERE e.atualizadoEm > :ultimaSincronizacao ORDER BY e.atualizadoEm")
-    List<Entrega> findByAtualizadoEmAfter(@Param("ultimaSincronizacao") LocalDateTime ultimaSincronizacao);
-
-    long countByStatus(String status);
-
-    /**
+    /** 
      * Retorna o maior atualizado_em entre todas as entregas,
      * usado para reconstruir a referência de sincronização após reinício.
      */
     @Query("SELECT MAX(e.atualizadoEm) FROM Entrega e")
-    OffsetDateTime findMaxAtualizadoEm();
+    Optional<OffsetDateTime> findMaxAtualizadoEm();
 }

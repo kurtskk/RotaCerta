@@ -3,10 +3,10 @@ package com.rotacerta.collector;
 import com.rotacerta.collector.dto.EntregaDto;
 import com.rotacerta.collector.dto.EntregasPageDto;
 import com.rotacerta.persistence.entity.Entrega;
-import com.rotacerta.persistence.entity.Ocorrencia;
 import com.rotacerta.persistence.repository.EntregaRepository;
 import com.rotacerta.persistence.repository.OcorrenciaRepository;
-import org.springframework.beans.factory.annotation.Autowired;
+import jakarta.validation.ConstraintViolation;
+import jakarta.validation.Validator;
 import org.springframework.context.ApplicationContext;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
@@ -18,6 +18,8 @@ import org.slf4j.LoggerFactory;
 import java.math.BigDecimal;
 import java.time.OffsetDateTime;
 import java.util.List;
+import java.util.Optional;
+import java.util.Set;
 
 /**
  * Serviço de sincronização de entregas e ocorrências.
@@ -39,6 +41,7 @@ public class EntregaService {
     private final PortalClient portalClient;
     private final EntregaRepository entregaRepository;
     private final OcorrenciaRepository ocorrenciaRepository;
+    private final Validator validator;
 
     private final ApplicationContext applicationContext;
 
@@ -49,10 +52,12 @@ public class EntregaService {
     public EntregaService(PortalClient portalClient,
                           EntregaRepository entregaRepository,
                           OcorrenciaRepository ocorrenciaRepository,
+                          Validator validator,
                           ApplicationContext applicationContext) {
         this.portalClient = portalClient;
         this.entregaRepository = entregaRepository;
         this.ocorrenciaRepository = ocorrenciaRepository;
+        this.validator = validator;
         this.applicationContext = applicationContext;
     }
 
@@ -104,7 +109,6 @@ public class EntregaService {
      * Roda a cada 1 minuto para buscar entregas novas e modificadas no portal.
      */
     @Scheduled(fixedDelayString = "${collector.sincronizacao-intervalo-ms:60000}", initialDelayString = "${collector.inicial-delay-ms:5000}")
-    @Transactional
     public void sincronizarAgendado() {
         try {
             log.info("Iniciando sincronização automática agendada...");
@@ -119,7 +123,6 @@ public class EntregaService {
      * Executa sincronização incremental.
      * Busca entregas modificadas e atualiza no banco.
      */
-    @Transactional
     public void sincronizarIncremental() {
         OffsetDateTime referenciaBase = (ultimaSincronizacao != null)
                 ? ultimaSincronizacao
@@ -132,16 +135,17 @@ public class EntregaService {
 
         final OffsetDateTime referencia = referenciaBase;
 
-        List<EntregaDto> todas = portalClient.buscarTodasEntregas();
+        // Ordena por -atualizado_em e para ao encontrar o primeiro registro antigo,
+        // evitando baixar todas as páginas quando poucas entregas mudaram.
+        // Atenção: depende do portal aceitar ordenacao por -atualizado_em.
+        List<EntregaDto> todas = portalClient.buscarTodasEntregas("-atualizado_em", referencia);
 
         // Filtra localmente apenas entregas atualizadas após a referência.
-        // O portal não expõe filtro de data na listagem, então filtramos aqui
-        // para não reprocessar entregas inalteradas.
         List<EntregaDto> modificadas = todas.stream()
                 .filter(dto -> dto.getAtualizado_em() != null && dto.getAtualizado_em().isAfter(referencia))
                 .toList();
 
-        log.info("Sincronização incremental: {} entregas no portal, {} modificadas após {}",
+        log.info("Sincronização incremental: {} entregas baixadas, {} modificadas após {}",
                 todas.size(), modificadas.size(), referencia);
 
         processarEntregas(modificadas);
@@ -152,7 +156,6 @@ public class EntregaService {
      * Força uma sincronização completa (carga inicial ou incremental)
      * para ser chamado via endpoint manual.
      */
-    @Transactional
     public void forcarSincronizacaoCompleta() {
         log.info("Iniciando sincronização completa forçada...");
         if (entregaRepository.count() == 0) {
@@ -169,10 +172,10 @@ public class EntregaService {
      */
     private OffsetDateTime recuperarUltimaSincronizacaoDoBanco() {
         try {
-            OffsetDateTime max = entregaRepository.findMaxAtualizadoEm();
-            if (max != null) {
-                log.info("Última sincronização recuperada do banco: {}", max);
-                return max;
+            Optional<OffsetDateTime> max = entregaRepository.findMaxAtualizadoEm();
+            if (max.isPresent()) {
+                log.info("Última sincronização recuperada do banco: {}", max.get());
+                return max.get();
             }
         } catch (Exception e) {
             log.warn("Não foi possível recuperar última sincronização do banco: {}", e.getMessage());
@@ -197,6 +200,17 @@ public class EntregaService {
 
     @Transactional
     void processarUmaEntrega(EntregaDto dto) {
+        // Valida o DTO antes de processar (aplica as anotacoes @NotBlank, @NotNull, etc.)
+        Set<ConstraintViolation<EntregaDto>> violacoes = validator.validate(dto);
+        if (!violacoes.isEmpty()) {
+            String campos = violacoes.stream()
+                    .map(v -> v.getPropertyPath() + ": " + v.getMessage())
+                    .reduce((a, b) -> a + "; " + b)
+                    .orElse("");
+            log.warn("Entrega invalida ignorada: {}", campos);
+            return;
+        }
+
         String codigoRastreio = dto.getCodigo_rastreio();
 
         // Busca entrega existente no banco
@@ -217,7 +231,19 @@ public class EntregaService {
         Entrega salva = entregaRepository.save(entrega);
 
         // Processa ocorrências (append-only, dedup por chave composta)
-        processarOcorrencias(salva, dto.getOcorrencias());
+        // Se a listagem do portal não trouxer o campo ocorrencias, busca o
+        // detalhe da entrega para completar o histórico.
+        List<EntregaDto.OcorrenciaDto> ocorrenciasDto = dto.getOcorrencias();
+        if ((ocorrenciasDto == null || ocorrenciasDto.isEmpty()) && salva.getCodigoRastreio() != null) {
+            try {
+                EntregaDto detalhe = portalClient.buscarDetalheEntrega(salva.getCodigoRastreio());
+                ocorrenciasDto = detalhe != null ? detalhe.getOcorrencias() : null;
+            } catch (Exception e) {
+                log.warn("Não foi possível buscar ocorrências do detalhe da entrega {}: {}",
+                        salva.getCodigoRastreio(), e.getMessage());
+            }
+        }
+        processarOcorrencias(salva, ocorrenciasDto);
     }
 
     private void processarOcorrencias(Entrega entrega, List<EntregaDto.OcorrenciaDto> ocorrenciasDto) {
@@ -226,19 +252,13 @@ public class EntregaService {
         }
 
         for (EntregaDto.OcorrenciaDto dto : ocorrenciasDto) {
-            // Verifica se já existe (dedup por chave composta no banco)
-            boolean jaExiste = ocorrenciaRepository.existsByEntregaCodigoRastreioAndTipoAndDescricaoAndOcorridoEm(
-                    entrega.getCodigoRastreio(), dto.getTipo(), dto.getDescricao(), dto.getOcorrido_em());
-
-            if (!jaExiste) {
-                Ocorrencia ocorrencia = new Ocorrencia();
-                ocorrencia.setEntregaCodigoRastreio(entrega.getCodigoRastreio());
-                ocorrencia.setTipo(dto.getTipo());
-                ocorrencia.setDescricao(dto.getDescricao());
-                ocorrencia.setLocal(dto.getLocal());
-                ocorrencia.setOcorridoEm(dto.getOcorrido_em());
-                ocorrenciaRepository.save(ocorrencia);
-            }
+            // INSERT ... ON CONFLICT DO NOTHING: atômico, sem race condition
+            ocorrenciaRepository.insertOcorrenciaSemDuplicar(
+                    entrega.getCodigoRastreio(),
+                    dto.getTipo(),
+                    dto.getDescricao(),
+                    dto.getLocal(),
+                    dto.getOcorrido_em());
         }
     }
 

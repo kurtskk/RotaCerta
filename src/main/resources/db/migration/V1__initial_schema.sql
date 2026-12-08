@@ -39,7 +39,7 @@ CREATE TABLE IF NOT EXISTS ocorrencias (
         REFERENCES entregas(codigo_rastreio)
         ON DELETE CASCADE,
     CONSTRAINT uk_ocorrencia_dedup
-        UNIQUE (entrega_codigo_rastreio, tipo, descricao, ocorrido_em)
+        UNIQUE (entrega_codigo_rastreio, tipo, ocorrido_em)
 );
 
 -- Índices para consultas frequentes

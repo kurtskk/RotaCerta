@@ -5,12 +5,12 @@ spring:
   datasource:
     url: jdbc:postgresql://${DB_HOST:localhost}:${DB_PORT:5432}/${DB_NAME:rotacerta}
     username: ${DB_USER:rotacerta}
-    password: ${DB_PASSWORD:senha_insegura_dev}
+    password: ${DB_PASSWORD:}
     driver-class-name: org.postgresql.Driver
 
   jpa:
     hibernate:
-      ddl-auto: update
+      ddl-auto: create
     show-sql: false
     open-in-view: false
     properties:
@@ -25,7 +25,7 @@ spring:
     locale: pt_BR
 
   flyway:
-    enabled: true
+    enabled: false
     locations: classpath:db/migration
     baseline-on-migrate: true
 
@@ -61,19 +61,6 @@ collector:
 web:
   page-size-default: 20
   page-size-max: 100
-
-# Actuator
-management:
-  endpoints:
-    web:
-      exposure:
-        include: health,info,metrics
-  endpoint:
-    health:
-      show-details: always
-  info:
-    env:
-      enabled: true
 
 logging:
   level:

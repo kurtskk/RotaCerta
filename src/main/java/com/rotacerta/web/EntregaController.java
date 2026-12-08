@@ -1,5 +1,6 @@
 package com.rotacerta.web;
 
+import org.springframework.beans.factory.annotation.Value;
 import com.rotacerta.collector.EntregaService;
 import com.rotacerta.persistence.entity.Entrega;
 import com.rotacerta.persistence.repository.EntregaRepository;
@@ -11,8 +12,6 @@ import org.springframework.data.domain.Sort;
 import org.springframework.stereotype.Controller;
 import org.springframework.ui.Model;
 import org.springframework.web.bind.annotation.*;
-
-import java.time.LocalDateTime;
 
 /**
  * Controlador da interface web.
@@ -28,6 +27,9 @@ public class EntregaController {
     private final EntregaRepository entregaRepository;
     private final OcorrenciaRepository ocorrenciaRepository;
     private final EntregaService entregaService;
+
+    @Value("${web.page-size-max:100}")
+    private int paginaTamanhoMax;
 
     public EntregaController(EntregaRepository entregaRepository,
                              OcorrenciaRepository ocorrenciaRepository,
@@ -49,7 +51,10 @@ public class EntregaController {
             @RequestParam(defaultValue = "20") int tamanho,
             Model model) {
 
-        Pageable pageable = PageRequest.of(pagina, tamanho, Sort.by("atualizadoEm").descending());
+        // Aplica teto ao tamanho da página para evitar carregar a tabela inteira
+        int tamanhoEfetivo = Math.min(tamanho, paginaTamanhoMax);
+
+        Pageable pageable = PageRequest.of(pagina, tamanhoEfetivo, Sort.by("atualizadoEm").descending());
         Page<Entrega> paginaEntregas;
 
         if (status != null && !status.isBlank()) {
@@ -77,6 +82,7 @@ public class EntregaController {
         model.addAttribute("busca", busca);
         model.addAttribute("tipoBusca", tipoBusca);
         model.addAttribute("ultimaSincronizacao", entregaService.getUltimaSincronizacao());
+        model.addAttribute("ultimaSincronizacaoBrasilia", entregaService.getUltimaSincronizacaoBrasilia());
 
         return "listagem";
     }
@@ -102,6 +108,7 @@ public class EntregaController {
     @GetMapping("/sincronizacao")
     public String sincronizacao(Model model) {
         model.addAttribute("ultimaSincronizacao", entregaService.getUltimaSincronizacao());
+        model.addAttribute("ultimaSincronizacaoBrasilia", entregaService.getUltimaSincronizacaoBrasilia());
         return "sincronizacao";
     }
 

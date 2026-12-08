@@ -1,6 +1,8 @@
 package com.rotacerta.web;
 
 import com.rotacerta.collector.EntregaService;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
@@ -17,6 +19,8 @@ import java.util.Map;
 @RestController
 @RequestMapping("/api/sync")
 public class SyncController {
+
+    private static final Logger log = LoggerFactory.getLogger(SyncController.class);
 
     private final EntregaService entregaService;
 
@@ -45,8 +49,9 @@ public class SyncController {
             response.put("totalEntregas", entregaService.contarEntregas());
             return ResponseEntity.ok(response);
         } catch (Exception e) {
+            log.error("Erro na sincronização forçada: {}", e.getMessage(), e);
             response.put("status", "erro");
-            response.put("mensagem", "Erro na sincronização: " + e.getMessage());
+            response.put("mensagem", "Erro na sincronização. Verifique os logs da aplicação.");
             return ResponseEntity.internalServerError().body(response);
         }
     }
